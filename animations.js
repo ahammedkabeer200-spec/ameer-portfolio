@@ -981,7 +981,8 @@
       const state = customCache[devKey];
       if (!state || !state.totalFrames) return;
       const maxWorkers = 2;
-      if (state.pumpRunning >= maxWorkers) return;
+      const needed = maxWorkers - state.pumpRunning;
+      if (needed <= 0) return;
       const runGen = state.gen;
 
       function pumpWorker() {
@@ -1008,8 +1009,8 @@
         });
       }
 
-      while (state.pumpRunning < maxWorkers) {
-        state.pumpRunning++;
+      state.pumpRunning += needed;
+      for (let w = 0; w < needed; w++) {
         pumpWorker();
       }
     }
