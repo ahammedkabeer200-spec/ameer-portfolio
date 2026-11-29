@@ -31,8 +31,8 @@
     // Custom admin-configured backgrounds cached per device
     let heroBackgroundConfig = window.__heroBackgroundConfig || null;
     const customCache = {
-      pc: { key: null, gen: 0, mode: 'default', frames: [], loaded: new Set(), decoding: new Set(), images: [], objectUrl: null, totalFrames: 0, keyStep: 8, pumpRunning: 0, config: {} },
-      mobile: { key: null, gen: 0, mode: 'default', frames: [], loaded: new Set(), decoding: new Set(), images: [], objectUrl: null, totalFrames: 0, keyStep: 8, pumpRunning: 0, config: {} }
+      pc: { key: null, gen: 0, mode: 'default', frames: [], loaded: new Set(), decoding: new Set(), failed: new Set(), images: [], objectUrl: null, totalFrames: 0, keyStep: 8, pumpRunning: 0, config: {} },
+      mobile: { key: null, gen: 0, mode: 'default', frames: [], loaded: new Set(), decoding: new Set(), failed: new Set(), images: [], objectUrl: null, totalFrames: 0, keyStep: 8, pumpRunning: 0, config: {} }
     };
 
     let targetProgress = 0;
@@ -78,12 +78,22 @@
       return entry.complete && entry.naturalWidth > 0 ? { w: entry.naturalWidth, h: entry.naturalHeight } : null;
     }
 
+    function dataUrlToBlob(dataUrl) {
+      const comma = dataUrl.indexOf(',');
+      if (comma === -1) return null;
+      const meta = dataUrl.slice(5, comma);
+      const mime = meta.split(';')[0] || 'image/webp';
+      const bin = atob(dataUrl.slice(comma + 1));
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return new Blob([arr], { type: mime });
+    }
+
     async function decodeFrameFast(src) {
       if (typeof createImageBitmap === 'function' && src && src.startsWith('data:')) {
         try {
-          const resp = await fetch(src);
-          const blob = await resp.blob();
-          return await createImageBitmap(blob);
+          const blob = dataUrlToBlob(src);
+          if (blob) return await createImageBitmap(blob);
         } catch (e) {
           // Fall back cleanly to HTMLImageElement
         }
@@ -117,6 +127,7 @@
       state.images = [];
       state.loaded = new Set();
       state.decoding = new Set();
+      state.failed = new Set();
     }
 
     function getMaxDecodedBudget(mobile, totalFrames) {
@@ -769,11 +780,11 @@
     function resizeBgCanvas() {
       const mobile = isMobileMode();
       const rawDpr = window.devicePixelRatio || 1;
-      const capDpr = Math.min(rawDpr, 1.5);
+      const capDpr = Math.min(rawDpr, mobile ? 1.5 : 1.25);
       let cw = Math.round(window.innerWidth * capDpr);
       let ch = Math.round(window.innerHeight * capDpr);
-      const maxW = mobile ? 960 : 1920;
-      const maxH = mobile ? 1440 : 1200;
+      const maxW = mobile ? 960 : 1600;
+      const maxH = mobile ? 1440 : 1000;
       if (cw > maxW || ch > maxH) {
         const shrink = Math.min(maxW / cw, maxH / ch);
         cw = Math.max(1, Math.round(cw * shrink));
@@ -922,6 +933,7 @@
         if (onDone) onDone();
       }).catch(() => {
         state.decoding.delete(idx);
+        if (state.failed) state.failed.add(idx);
         if (onDone) onDone();
       });
     }
@@ -931,7 +943,7 @@
       if (!total) return null;
       const mobile = devKey === 'mobile';
       const focus = Math.max(0, Math.min(total - 1, Math.round(targetProgress * (total - 1))));
-      const isAvail = (i) => i >= 0 && i < total && state.frames[i] && !state.loaded.has(i) && !state.decoding.has(i);
+      const isAvail = (i) => i >= 0 && i < total && state.frames[i] && !state.loaded.has(i) && !state.decoding.has(i) && !(state.failed && state.failed.has(i));
 
       // 1. Immediate proximity window around scroll position (keeps active scrub 60fps)
       if (isAvail(focus)) return { idx: focus, urgent: true };
@@ -1006,16 +1018,23 @@
     requestAnimationFrame(bgAnimationLoop);
   }
 
-  // Wait for all libraries to load
+  // Wait for all libraries to load (guarantees single initialization)
   function waitForLibs(cb) {
+    let initialized = false;
+    function done() {
+      if (initialized) return;
+      initialized = true;
+      clearInterval(check);
+      clearTimeout(safetyTimer);
+      cb();
+    }
     const check = setInterval(() => {
       if (typeof gsap !== 'undefined' && typeof ScrollTrigger !== 'undefined' && typeof Lenis !== 'undefined') {
-        clearInterval(check);
-        cb();
+        done();
       }
     }, 100);
     // Safety timeout: proceed without libs after 5s
-    setTimeout(() => { clearInterval(check); cb(); }, 5000);
+    const safetyTimer = setTimeout(done, 5000);
   }
 
   waitForLibs(initAllAnimations);
