@@ -260,7 +260,7 @@
               </div>
               <div class="form-group" style="margin-bottom: 0;">
                 <label>Video Frames (240–480)</label>
-                <select id="bgFrameCount_pc" class="form-select" style="padding: 0.6rem 0.75rem; font-size: 0.8rem;">
+                <select id="bgFrameCount_pc" class="form-select" style="padding: 0.6rem 0.75rem; font-size: 0.8rem;" onchange="this.dataset.userChanged='1'">
                   <option value="240" selected>240 Frames (Min HQ)</option>
                   <option value="300">300 Frames (Fluid)</option>
                   <option value="360">360 Frames (Ultra Smooth)</option>
@@ -358,7 +358,7 @@
               </div>
               <div class="form-group" style="margin-bottom: 0;">
                 <label>Video Frames (240–480)</label>
-                <select id="bgFrameCount_mobile" class="form-select" style="padding: 0.6rem 0.75rem; font-size: 0.8rem;">
+                <select id="bgFrameCount_mobile" class="form-select" style="padding: 0.6rem 0.75rem; font-size: 0.8rem;" onchange="this.dataset.userChanged='1'">
                   <option value="240" selected>240 Frames (Min HQ)</option>
                   <option value="300">300 Frames (Fluid)</option>
                   <option value="360">360 Frames (Ultra Smooth)</option>
@@ -2274,7 +2274,7 @@
       };
       const branch = conf.branch || 'main';
 
-      // Step 1: Upload all blobs with concurrency pool of 5
+      // Step 1: Upload all blobs with throttled concurrency + automatic rate-limit retry (supports 240–480+ frames cleanly)
       const blobResults = new Array(fileEntries.length);
       let completed = 0;
       let cursor = 0;
@@ -2286,29 +2286,43 @@
         reader.readAsDataURL(blob);
       });
 
-      async function worker() {
-        while (cursor < fileEntries.length) {
-          const i = cursor++;
-          const entry = fileEntries[i];
-          const b64 = await toBase64(entry.blob);
+      async function uploadBlobWithRetry(entry) {
+        const b64 = await toBase64(entry.blob);
+        for (let attempt = 0; attempt <= 4; attempt++) {
           const blobRes = await fetch(`${apiBase}/git/blobs`, {
             method: 'POST',
             headers,
             body: JSON.stringify({ content: b64, encoding: 'base64' })
           });
-          if (!blobRes.ok) {
-            const err = await blobRes.json().catch(() => ({}));
-            throw new Error(err.message || `Blob upload failed (${blobRes.status})`);
+          if (blobRes.ok) {
+            return await blobRes.json();
           }
-          const blobJson = await blobRes.json();
+          if ((blobRes.status === 403 || blobRes.status === 429 || blobRes.status >= 500) && attempt < 4) {
+            const retryAfter = parseInt(blobRes.headers.get('Retry-After') || '0', 10);
+            const waitMs = Math.max(retryAfter * 1000, 700 * Math.pow(2, attempt));
+            await new Promise(r => setTimeout(r, waitMs));
+            continue;
+          }
+          const err = await blobRes.json().catch(() => ({}));
+          throw new Error(err.message || `Blob upload failed (${blobRes.status})`);
+        }
+      }
+
+      async function worker() {
+        while (cursor < fileEntries.length) {
+          const i = cursor++;
+          const entry = fileEntries[i];
+          const blobJson = await uploadBlobWithRetry(entry);
           blobResults[i] = { path: entry.path, mode: '100644', type: 'blob', sha: blobJson.sha };
           completed++;
           if (onProgress) onProgress(completed, fileEntries.length);
+          if (fileEntries.length > 100) await new Promise(r => setTimeout(r, 45));
         }
       }
 
       const workers = [];
-      for (let w = 0; w < Math.min(5, fileEntries.length); w++) workers.push(worker());
+      const concurrency = fileEntries.length > 180 ? 3 : 5;
+      for (let w = 0; w < Math.min(concurrency, fileEntries.length); w++) workers.push(worker());
       await Promise.all(workers);
 
       // Step 2: Get HEAD ref & base tree
@@ -2374,10 +2388,25 @@
       let currentBatch = [];
       let currentStart = 0;
       let currentBytes = 0;
-      const MAX_DOC_BYTES = 550000;
+      const MAX_DOC_BYTES = 350000;
 
       for (let i = 0; i < dataUrls.length; i++) {
-        const url = dataUrls[i];
+        let url = dataUrls[i];
+        // Safety guard against single-frame payloads exceeding Firestore's 1 MiB limit (e.g. PNG fallback)
+        if (url && url.length > 780000) {
+          try {
+            const bmp = await createImageBitmap(await (await fetch(url)).blob());
+            const sc = Math.min(1, 1080 / Math.max(bmp.width, bmp.height));
+            const c = document.createElement('canvas');
+            c.width = Math.max(2, Math.round(bmp.width * sc));
+            c.height = Math.max(2, Math.round(bmp.height * sc));
+            c.getContext('2d', { alpha: false }).drawImage(bmp, 0, 0, c.width, c.height);
+            bmp.close();
+            let shrunk = c.toDataURL('image/webp', 0.75);
+            if (!shrunk.startsWith('data:image/webp')) shrunk = c.toDataURL('image/jpeg', 0.78);
+            url = shrunk;
+          } catch (e) {}
+        }
         if (currentBatch.length > 0 && currentBytes + url.length > MAX_DOC_BYTES) {
           chunks.push(currentBatch);
           startIndices.push(currentStart);
@@ -2393,16 +2422,26 @@
         startIndices.push(currentStart);
       }
 
+      const uploadedAt = new Date().toISOString();
       await _runChunkUploadPool(chunks.length, async (c) => {
-        await db.collection('content').doc(`${prefix}_${c}`).set({
+        const payload = {
           frames: chunks[c],
           chunkIndex: c,
           totalChunks: chunks.length,
           startFrameIndex: startIndices[c],
           totalSequenceFrames: dataUrls.length,
-          updatedAt: new Date().toISOString()
-        });
-      }, onProgress, 6);
+          updatedAt: uploadedAt
+        };
+        for (let attempt = 0; attempt <= 4; attempt++) {
+          try {
+            await db.collection('content').doc(`${prefix}_${c}`).set(payload);
+            return;
+          } catch (err) {
+            if (attempt === 4) throw err;
+            await new Promise(r => setTimeout(r, 600 * Math.pow(2, attempt)));
+          }
+        }
+      }, onProgress, 3);
 
       return chunks.length;
     }
@@ -2528,7 +2567,7 @@
       document.getElementById(`bgYVal_${device}`).textContent = posYEl ? posYEl.value : 50;
       if (urlEl) urlEl.value = cfg.url || '';
       const frameSelEl = document.getElementById(`bgFrameCount_${device}`);
-      if (frameSelEl && cfg.totalFrames && [240, 300, 360, 480].includes(cfg.totalFrames)) {
+      if (frameSelEl && !frameSelEl.dataset.userChanged && cfg.totalFrames && [240, 300, 360, 480].includes(cfg.totalFrames)) {
         frameSelEl.value = String(cfg.totalFrames);
       }
 
@@ -2674,6 +2713,16 @@
       return entries;
     }
 
+    function _dataUrlToBlob(dataUrl) {
+      const comma = dataUrl.indexOf(',');
+      const meta = dataUrl.slice(5, comma);
+      const mime = meta.split(';')[0] || 'image/webp';
+      const bin = atob(dataUrl.slice(comma + 1));
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return new Blob([arr], { type: mime });
+    }
+
     async function _publishSequenceFrames(device, frameBlobs, localUrls, commitLabel) {
       const conf = getGitHubConfig();
       const bg = _ensureHeroBackgroundStruct();
@@ -2681,11 +2730,15 @@
       const folderStamp = `hero-seq-${device}-${Date.now()}`;
 
       if (conf.token && conf.owner && conf.repo) {
-        const items = frameBlobs.map((blob, i) => ({
-          blob,
-          path: `assets/uploads/${folderStamp}/frame-${String(i + 1).padStart(3, '0')}.webp`
-        }));
-        _setBgProgress(device, true, `Uploading ${total} HQ frames in 1 commit...`, 60);
+        const items = localUrls.map((url, i) => {
+          const blob = (frameBlobs && frameBlobs[i]) || _dataUrlToBlob(url);
+          const ext = (blob.type && blob.type.includes('jpeg')) ? 'jpg' : 'webp';
+          return {
+            blob,
+            path: `assets/uploads/${folderStamp}/frame-${String(i + 1).padStart(3, '0')}.${ext}`
+          };
+        });
+        _setBgProgress(device, true, `Uploading ${total} HQ frames...`, 60);
         const paths = await _batchCommitAssetsToGitHub(
           items,
           `Upload ${total} HQ ${commitLabel} for ${device}`,
@@ -2885,7 +2938,7 @@
       }
     }
 
-    // Extracts 240–480 crisp HQ WebP frames reliably on desktop and mobile browsers
+    // Extracts 240–480 crisp HQ WebP frames reliably on desktop and mobile browsers (with JPEG fallback for Safari)
     async function _extractHqFramesFromVideoFile(file, device, enhanceHq, desiredFrames, onProgress) {
       return await new Promise((resolve, reject) => {
         const video = document.createElement('video');
@@ -2894,15 +2947,24 @@
         video.setAttribute('muted', '');
         video.setAttribute('playsinline', '');
         video.preload = 'auto';
+        // Keep video attached offscreen so mobile/Safari hardware decoders never suspend mid-extraction past 240 frames
+        video.style.cssText = 'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;';
+        if (document.body) document.body.appendChild(video);
         const objUrl = URL.createObjectURL(file);
         video.src = objUrl;
 
         let started = false;
         let settled = false;
+        const cleanupVideo = () => {
+          try { video.pause(); } catch (e) {}
+          try { video.removeAttribute('src'); video.load(); } catch (e) {}
+          try { if (video.parentNode) video.parentNode.removeChild(video); } catch (e) {}
+          try { URL.revokeObjectURL(objUrl); } catch (e) {}
+        };
         const failClean = (err) => {
           if (settled) return;
           settled = true;
-          URL.revokeObjectURL(objUrl);
+          cleanupVideo();
           reject(err);
         };
 
@@ -2910,22 +2972,48 @@
           if (!started) {
             failClean(new Error('Video codec timed out loading in browser. Try MP4 (H.264) or WebM format.'));
           }
-        }, 15000);
+        }, 18000);
 
         video.onerror = () => {
           clearTimeout(metaTimer);
           failClean(new Error('Could not decode uploaded video format in browser.'));
         };
 
+        const seekTo = (t, allowSkip) => new Promise((resSeek) => {
+          if (allowSkip && Math.abs(video.currentTime - t) < 0.0003 && video.readyState >= 2) {
+            resSeek();
+            return;
+          }
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            video.removeEventListener('seeked', finish);
+            clearTimeout(guard);
+            resSeek();
+          };
+          const guard = setTimeout(finish, 1200);
+          video.addEventListener('seeked', finish, { once: true });
+          video.currentTime = t;
+        });
+
         const startExtraction = async () => {
           if (started || settled) return;
           started = true;
           clearTimeout(metaTimer);
           try {
+            // Resolve real duration on WebM streams reporting Infinity
+            if (video.duration === Infinity) {
+              await seekTo(1e7, false);
+              await seekTo(0, false);
+            }
             let dur = video.duration;
             if (!Number.isFinite(dur) || dur <= 0) dur = 3.0;
             const targetFpsCount = Math.max(240, Math.min(480, parseInt(desiredFrames, 10) || 240));
-            const maxDim = device === 'mobile' ? 1080 : 1440;
+            const maxDim = targetFpsCount > 240
+              ? (device === 'mobile' ? 960 : 1280)
+              : (device === 'mobile' ? 1080 : 1440);
+            const quality = targetFpsCount >= 400 ? 0.78 : (targetFpsCount > 240 ? 0.81 : 0.85);
             const vw = video.videoWidth || 1080;
             const vh = video.videoHeight || 1920;
             const scale = Math.min(1, maxDim / Math.max(vw, vh));
@@ -2942,39 +3030,29 @@
               ctx.filter = 'contrast(1.06) saturate(1.04)';
             }
 
-            const seekTo = (t) => new Promise((resSeek) => {
-              if (Math.abs(video.currentTime - t) < 0.005 && video.readyState >= 2) {
-                resSeek();
-                return;
-              }
-              let done = false;
-              const finish = () => {
-                if (done) return;
-                done = true;
-                video.removeEventListener('seeked', finish);
-                clearTimeout(guard);
-                resSeek();
-              };
-              const guard = setTimeout(finish, 900);
-              video.addEventListener('seeked', finish, { once: true });
-              video.currentTime = t;
-            });
+            // Detect WebP support on canvas.toDataURL (Safari falls back to PNG, which bloats payloads > 1 MiB)
+            const testWebp = canvas.toDataURL('image/webp', quality);
+            const encodeMime = testWebp.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg';
 
             const extracted = new Array(targetFpsCount);
             const safeMaxTime = Math.max(0.05, dur - 0.03);
             for (let i = 0; i < targetFpsCount; i++) {
               const seekTime = i === 0
-                ? Math.min(0.01, safeMaxTime)
+                ? Math.min(0.005, safeMaxTime)
                 : Math.min(safeMaxTime, (i / (targetFpsCount - 1)) * safeMaxTime);
-              await seekTo(seekTime);
+              await seekTo(seekTime, i > 0);
               ctx.drawImage(video, 0, 0, outW, outH);
-              const blob = await new Promise((res) => canvas.toBlob(res, 'image/webp', 0.85));
-              if (!blob) throw new Error('Failed to encode video frame.');
-              extracted[i] = blob;
+              const dataUrl = canvas.toDataURL(encodeMime, quality);
+              if (!dataUrl || dataUrl.length < 32) throw new Error('Failed to encode video frame.');
+              extracted[i] = dataUrl;
               if (onProgress) onProgress(i + 1, targetFpsCount);
+              // Yield briefly every 12 frames so mobile UI stays responsive during 300–480 frame extraction
+              if (i % 12 === 11) {
+                await new Promise(r => setTimeout(r, 0));
+              }
             }
             settled = true;
-            URL.revokeObjectURL(objUrl);
+            cleanupVideo();
             resolve(extracted);
           } catch (e) {
             failClean(e);
@@ -3019,20 +3097,11 @@
 
         if (videoMode === 'scroll-frames') {
           _setBgProgress(device, true, `Extracting ${desiredFrames} HQ frames from video...`, 4);
-          const frameBlobs = await _extractHqFramesFromVideoFile(file, device, enhanceHq, desiredFrames, (curr, tot) => {
-            _setBgProgress(device, true, `Extracting HQ frame ${curr}/${tot}...`, Math.round((curr / tot) * 52));
+          const localUrls = await _extractHqFramesFromVideoFile(file, device, enhanceHq, desiredFrames, (curr, tot) => {
+            _setBgProgress(device, true, `Extracting HQ frame ${curr}/${tot}...`, Math.round((curr / tot) * 58));
           });
 
-          const total = frameBlobs.length;
-          const localUrls = new Array(total);
-          for (let i = 0; i < total; i++) {
-            localUrls[i] = await _blobToDataUrl(frameBlobs[i]);
-            if (i % 40 === 0) {
-              _setBgProgress(device, true, `Preparing frame batch ${i + 1}/${total}...`, 52 + Math.round((i / total) * 7));
-            }
-          }
-
-          await _publishSequenceFrames(device, frameBlobs, localUrls, 'video-extracted frames');
+          await _publishSequenceFrames(device, null, localUrls, 'video-extracted frames');
         } else {
           const playbackType = videoMode === 'video-scroll' ? 'scroll' : 'loop';
           const objUrl = URL.createObjectURL(file);
