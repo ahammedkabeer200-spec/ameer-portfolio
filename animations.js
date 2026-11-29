@@ -239,21 +239,24 @@
         nx = (cw - nw) * posX;
         ny = (ch - nh) * posY;
       } else {
-        // Smart default framing
+        // Smart default framing: preserve full portrait & hair headroom without zooming/cropping on short laptop screens
         if (isMobile) {
           const scale = Math.max(cw / iw, ch / ih);
           nw = iw * scale;
           nh = ih * scale;
           nx = (cw - nw) * posX;
-          ny = (ch - nh) * posY;
+          const mobilePosY = posY === 0.5 ? 0.2 : posY;
+          ny = (ch - nh) * mobilePosY;
         } else {
           const customSeq = customCache.pc.mode !== 'default';
           if (customSeq) {
-            const scale = Math.max(cw / iw, ch / ih);
+            const scale = Math.min(cw / iw, (ch * 0.94) / ih);
             nw = iw * scale;
             nh = ih * scale;
             nx = (cw - nw) * posX;
-            ny = (ch - nh) * posY;
+            // Anchor portrait cleanly to bottom edge so 100% of breathing headroom sits above the hair
+            const baseAnchor = ch - nh;
+            ny = posY === 0.5 ? Math.max(0, Math.round(baseAnchor)) : Math.max(0, Math.round(baseAnchor * posY));
           } else {
             const cssScale = Math.min(1.35, Math.max(0.70, (window.innerHeight * 0.92) / ih));
             const scale = cssScale * dpr;
@@ -279,37 +282,40 @@
         return;
       }
 
-      // Subtle border feather only on default desktop frame if smaller than canvas
-      if (!isMobile && customCache.pc.mode === 'default' && fit === 'smart') {
-        const fadeX = Math.min(48 * dpr, nw * 0.06);
-        const fadeY = Math.min(24 * dpr, nh * 0.04);
+      // Smoothly feather portrait frame edges into #000000 when letterboxed on desktop
+      if (!isMobile && fit === 'smart') {
+        const isCustomPc = customCache.pc.mode !== 'default';
+        const fadeX = isCustomPc ? Math.min(160 * dpr, nw * 0.16) : Math.min(48 * dpr, nw * 0.06);
+        const fadeY = isCustomPc ? Math.min(54 * dpr, nh * 0.08) : Math.min(24 * dpr, nh * 0.04);
 
-        if (nx > 0) {
+        if (nx > 1) {
           const leftGrad = ctx.createLinearGradient(nx, 0, nx + fadeX, 0);
           leftGrad.addColorStop(0, '#000000');
           leftGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
           ctx.fillStyle = leftGrad;
-          ctx.fillRect(nx - 1, ny, fadeX + 1, nh);
+          ctx.fillRect(nx - 1, ny - 1, fadeX + 1, nh + 2);
 
           const rightGrad = ctx.createLinearGradient(nx + nw - fadeX, 0, nx + nw, 0);
           rightGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
           rightGrad.addColorStop(1, '#000000');
           ctx.fillStyle = rightGrad;
-          ctx.fillRect(nx + nw - fadeX - 1, ny, fadeX + 2, nh);
+          ctx.fillRect(nx + nw - fadeX - 1, ny - 1, fadeX + 2, nh + 2);
         }
 
-        if (ny > 0) {
+        if (ny > 1) {
           const topGrad = ctx.createLinearGradient(0, ny, 0, ny + fadeY);
           topGrad.addColorStop(0, '#000000');
           topGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
           ctx.fillStyle = topGrad;
-          ctx.fillRect(nx, ny - 1, nw, fadeY + 1);
+          ctx.fillRect(nx - 1, ny - 1, nw + 2, fadeY + 1);
+        }
 
+        if (ny + nh < ch - 1) {
           const botGrad = ctx.createLinearGradient(0, ny + nh - fadeY, 0, ny + nh);
           botGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
           botGrad.addColorStop(1, '#000000');
           ctx.fillStyle = botGrad;
-          ctx.fillRect(nx, ny + nh - fadeY - 1, nw, fadeY + 2);
+          ctx.fillRect(nx - 1, ny + nh - fadeY - 1, nw + 2, fadeY + 2);
         }
       }
     }
@@ -382,9 +388,12 @@
     function setLayerVisibility(mode, cfg) {
       activeRenderMode = mode;
       activeVideoConfig = cfg || {};
+      const mobile = isMobileMode();
+      const rawFit = (cfg && cfg.fit) || 'smart';
       const posX = (cfg && cfg.posX !== undefined) ? cfg.posX : 50;
-      const posY = (cfg && cfg.posY !== undefined) ? cfg.posY : 50;
-      const fit = (cfg && cfg.fit === 'contain') ? 'contain' : 'cover';
+      const rawPosY = (cfg && cfg.posY !== undefined) ? cfg.posY : 50;
+      const fit = (rawFit === 'contain' || (!mobile && rawFit === 'smart')) ? 'contain' : 'cover';
+      const posY = (rawFit === 'smart') ? (mobile ? 20 : 100) : rawPosY;
 
       if (mode === 'video-loop') {
         canvas.style.display = 'none';
