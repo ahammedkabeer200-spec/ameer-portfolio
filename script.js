@@ -501,14 +501,23 @@ function setLinkHref(id, href) {
   if (el && href) el.href = href;
 }
 
-// Ambient Cursor Glow Tracker
+// Ambient Cursor Glow Tracker (desktop fine pointer only, rAF-throttled)
 function initCursorGlow() {
   const glow = document.getElementById('cursorGlow');
-  if (!glow) return;
+  if (!glow || (window.matchMedia && !window.matchMedia('(pointer: fine)').matches)) return;
 
+  let pendingX = 0, pendingY = 0, scheduled = false;
   window.addEventListener('pointermove', (e) => {
-    glow.style.transform = `translate(${e.clientX}px, ${e.clientY}px) translate(-50%, -50%)`;
-  });
+    pendingX = e.clientX;
+    pendingY = e.clientY;
+    if (!scheduled) {
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        glow.style.transform = `translate3d(${pendingX}px, ${pendingY}px, 0) translate(-50%, -50%)`;
+      });
+    }
+  }, { passive: true });
 }
 
 // Load Projects Data

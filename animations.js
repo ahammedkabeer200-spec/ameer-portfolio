@@ -31,14 +31,15 @@
     // Custom admin-configured backgrounds cached per device
     let heroBackgroundConfig = window.__heroBackgroundConfig || null;
     const customCache = {
-      pc: { key: null, mode: 'default', frames: [], loaded: new Set(), images: [], objectUrl: null, totalFrames: 0, config: {} },
-      mobile: { key: null, mode: 'default', frames: [], loaded: new Set(), images: [], objectUrl: null, totalFrames: 0, config: {} }
+      pc: { key: null, gen: 0, mode: 'default', frames: [], loaded: new Set(), decoding: new Set(), images: [], objectUrl: null, totalFrames: 0, keyStep: 8, pumpRunning: 0, config: {} },
+      mobile: { key: null, gen: 0, mode: 'default', frames: [], loaded: new Set(), decoding: new Set(), images: [], objectUrl: null, totalFrames: 0, keyStep: 8, pumpRunning: 0, config: {} }
     };
 
     let targetProgress = 0;
     let currentProgress = 0;
     let lastDrawnIdx = -1;
     let lastDrawnImg = null;
+    let lastDrawnHighQ = false;
     let forceRedraw = false;
     let lastIsMobile = null;
     let activeRenderMode = 'sequence'; // 'sequence' | 'video-loop' | 'video-scroll' | 'image'
@@ -46,8 +47,105 @@
     let defaultQueueGen = 0;
     let defaultBootTimer = null;
 
+    // Performance & compositor state (avoids per-frame layout reflows and style invalidation)
+    let cachedMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    let lastDimVal = -1;
+    let lastScrollPaintMs = 0;
+    let lastTickMs = performance.now();
+    let sharpSettleTimer = null;
+    let activeDrawDpr = 1;
+
     function isMobileMode() {
       return window.innerWidth < 768 || window.innerHeight > window.innerWidth;
+    }
+
+    function refreshMaxScroll() {
+      cachedMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    }
+
+    if (typeof ResizeObserver !== 'undefined' && document.body) {
+      try {
+        const ro = new ResizeObserver(refreshMaxScroll);
+        ro.observe(document.body);
+      } catch (e) {}
+    }
+
+    function getSourceDims(entry) {
+      if (!entry) return null;
+      if (typeof ImageBitmap !== 'undefined' && entry instanceof ImageBitmap) {
+        return entry.width > 0 && entry.height > 0 ? { w: entry.width, h: entry.height } : null;
+      }
+      return entry.complete && entry.naturalWidth > 0 ? { w: entry.naturalWidth, h: entry.naturalHeight } : null;
+    }
+
+    async function decodeFrameFast(src) {
+      if (typeof createImageBitmap === 'function' && src && src.startsWith('data:')) {
+        try {
+          const resp = await fetch(src);
+          const blob = await resp.blob();
+          return await createImageBitmap(blob);
+        } catch (e) {
+          // Fall back cleanly to HTMLImageElement
+        }
+      }
+      return await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = function () {
+          if (img.decode) {
+            img.decode().then(() => resolve(img)).catch(() => resolve(img));
+          } else {
+            resolve(img);
+          }
+        };
+        img.onerror = reject;
+        img.src = src;
+      });
+    }
+
+    function disposeEntry(entry) {
+      if (!entry) return;
+      if (typeof ImageBitmap !== 'undefined' && entry instanceof ImageBitmap) {
+        try { entry.close(); } catch (e) {}
+      }
+    }
+
+    function clearStateImages(state) {
+      if (!state || !Array.isArray(state.images)) return;
+      state.images.forEach((entry) => {
+        if (entry && entry !== lastDrawnImg) disposeEntry(entry);
+      });
+      state.images = [];
+      state.loaded = new Set();
+      state.decoding = new Set();
+    }
+
+    function getMaxDecodedBudget(mobile, totalFrames) {
+      if (totalFrames <= 120) return totalFrames;
+      return mobile ? 140 : 280;
+    }
+
+    function evictFarthestFrame(state, focusIdx) {
+      let worstIdx = -1;
+      let worstDist = -1;
+      const step = state.keyStep || 8;
+      const lastIdx = (state.totalFrames || 1) - 1;
+
+      state.loaded.forEach((k) => {
+        if (k === 0 || k === lastIdx || k % step === 0) return;
+        const entry = state.images[k];
+        if (!entry || entry === lastDrawnImg) return;
+        const d = Math.abs(k - focusIdx);
+        if (d > 18 && d > worstDist) {
+          worstDist = d;
+          worstIdx = k;
+        }
+      });
+
+      if (worstIdx !== -1) {
+        disposeEntry(state.images[worstIdx]);
+        state.images[worstIdx] = null;
+        state.loaded.delete(worstIdx);
+      }
     }
 
     function resolveUrl(url) {
@@ -72,39 +170,38 @@
 
     function getBestAvailableImage(targetIdx, mobile) {
       const state = customCache[mobile ? 'mobile' : 'pc'];
-      if (state.mode === 'sequence' && state.images.length > 0) {
-        if (state.loaded.has(targetIdx)) return state.images[targetIdx];
+      if (state.mode === 'sequence' && state.totalFrames > 0) {
+        if (state.loaded.has(targetIdx) && getSourceDims(state.images[targetIdx])) {
+          return state.images[targetIdx];
+        }
         for (let offset = 1; offset < state.totalFrames; offset++) {
           const prev = targetIdx - offset;
-          if (prev >= 0 && state.loaded.has(prev)) return state.images[prev];
+          if (prev >= 0 && state.loaded.has(prev) && getSourceDims(state.images[prev])) return state.images[prev];
           const next = targetIdx + offset;
-          if (next < state.totalFrames && state.loaded.has(next)) return state.images[next];
+          if (next < state.totalFrames && state.loaded.has(next) && getSourceDims(state.images[next])) return state.images[next];
         }
-        return state.images[0] || null;
+        return getSourceDims(state.images[0]) ? state.images[0] : (getSourceDims(lastDrawnImg) ? lastDrawnImg : null);
       }
 
       const loaded = mobile ? loadedDefaultMobile : loadedDefaultDesktop;
       const images = mobile ? defaultMobileImages : defaultDesktopImages;
-      if (loaded.has(targetIdx)) return images[targetIdx];
+      if (loaded.has(targetIdx) && getSourceDims(images[targetIdx])) return images[targetIdx];
       for (let offset = 1; offset < DEFAULT_FRAMES; offset++) {
         const prev = targetIdx - offset;
-        if (prev >= 0 && loaded.has(prev)) return images[prev];
+        if (prev >= 0 && loaded.has(prev) && getSourceDims(images[prev])) return images[prev];
         const next = targetIdx + offset;
-        if (next < DEFAULT_FRAMES && loaded.has(next)) return images[next];
+        if (next < DEFAULT_FRAMES && loaded.has(next) && getSourceDims(images[next])) return images[next];
       }
-      return images[0] || null;
+      return getSourceDims(images[0]) ? images[0] : null;
     }
 
-    function drawSourceToCanvas(source, iw, ih, opts) {
+    function drawSourceToCanvas(source, iw, ih, opts, useHighQuality) {
       if (!source || !iw || !ih) return;
 
       const cw = canvas.width;
       const ch = canvas.height;
-      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const dpr = activeDrawDpr || Math.min(window.devicePixelRatio || 1, 1.5);
       const isMobile = isMobileMode();
-
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(0, 0, cw, ch);
 
       const fit = (opts && opts.fit) || 'smart';
       const posX = (opts && opts.posX !== undefined ? opts.posX : 50) / 100;
@@ -157,9 +254,19 @@
         }
       }
 
+      // Skip redundant full-canvas black clear when scaled media fills entire frame
+      if (nx > 0.5 || ny > 0.5 || (nx + nw) < cw - 0.5 || (ny + nh) < ch - 0.5) {
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, cw, ch);
+      }
+
       ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(source, 0, 0, iw, ih, nx, ny, nw, nh);
+      ctx.imageSmoothingQuality = useHighQuality ? 'high' : 'medium';
+      try {
+        ctx.drawImage(source, 0, 0, iw, ih, nx, ny, nw, nh);
+      } catch (e) {
+        return;
+      }
 
       // Subtle border feather only on default desktop frame if smaller than canvas
       if (!isMobile && customCache.pc.mode === 'default' && fit === 'smart') {
@@ -196,7 +303,17 @@
       }
     }
 
-    function renderBgCurrent(force) {
+    function scheduleSharpSettle() {
+      if (sharpSettleTimer) clearTimeout(sharpSettleTimer);
+      sharpSettleTimer = setTimeout(() => {
+        sharpSettleTimer = null;
+        if (!lastDrawnHighQ && activeRenderMode === 'sequence') {
+          renderBgCurrent(true, true);
+        }
+      }, 140);
+    }
+
+    function renderBgCurrent(force, highQuality) {
       const mobile = isMobileMode();
       const devKey = mobile ? 'mobile' : 'pc';
       const customState = customCache[devKey];
@@ -207,25 +324,35 @@
 
       if (activeRenderMode === 'video-scroll') {
         if (videoEl && videoEl.readyState >= 2) {
-          drawSourceToCanvas(videoEl, videoEl.videoWidth, videoEl.videoHeight, activeVideoConfig);
+          drawSourceToCanvas(videoEl, videoEl.videoWidth, videoEl.videoHeight, activeVideoConfig, Boolean(highQuality));
         }
         return;
       }
 
-      if (customState.mode === 'pending' || customState.mode === 'loading') {
+      if (customState.mode === 'pending') {
         return;
       }
 
-      const total = customState.mode === 'sequence' && customState.totalFrames > 0
+      const total = (customState.mode === 'sequence' || customState.mode === 'loading') && customState.totalFrames > 0
         ? customState.totalFrames
         : DEFAULT_FRAMES;
 
       const idx = Math.max(0, Math.min(total - 1, Math.round(currentProgress * (total - 1))));
-      const img = getBestAvailableImage(idx, mobile);
-      if (img && img.complete && img.naturalWidth > 0 && (force || img !== lastDrawnImg)) {
-        drawSourceToCanvas(img, img.naturalWidth, img.naturalHeight, customState.config);
+      if (customState.mode === 'sequence' && Math.abs(idx - (customState.lastPumpFocus ?? -999)) >= 4) {
+        customState.lastPumpFocus = idx;
+        startCustomQueue(devKey);
+      }
+
+      const img = customState.mode === 'loading' ? lastDrawnImg : getBestAvailableImage(idx, mobile);
+      const dims = getSourceDims(img);
+      const useHQ = Boolean(highQuality);
+
+      if (dims && (force || img !== lastDrawnImg || (useHQ && !lastDrawnHighQ))) {
+        drawSourceToCanvas(img, dims.w, dims.h, customState.config, useHQ);
         lastDrawnIdx = idx;
         lastDrawnImg = img;
+        lastDrawnHighQ = useHQ;
+        if (!useHQ) scheduleSharpSettle();
       }
     }
 
@@ -233,9 +360,12 @@
       if (!bgWrap) return;
       const y = window.scrollY || 0;
       const vh = window.innerHeight || 800;
-      // Keep hero vivid (0 dim); gently dim up to 0.45 as user reads scrolled clean text sections
+      // Keep hero vivid (0 dim); gently dim up to 0.45 via GPU-composited opacity overlay
       const dim = Math.min(0.45, Math.max(0, (y - vh * 0.15) / (vh * 0.7)) * 0.45);
-      bgWrap.style.setProperty('--bg-scroll-dim', dim.toFixed(3));
+      if (Math.abs(dim - lastDimVal) >= 0.004 || (dim === 0 && lastDimVal !== 0)) {
+        lastDimVal = dim;
+        bgWrap.style.setProperty('--bg-scroll-dim', dim.toFixed(3));
+      }
     }
 
     function setLayerVisibility(mode, cfg) {
@@ -346,14 +476,16 @@
           if (!window.location.search.includes('preview=') && cachedRaw && devCachedCfg && devCachedCfg.mode && devCachedCfg.mode !== 'default') {
             const parsed = JSON.parse(cachedRaw);
             if (parsed && parsed.frame0) {
+              state.gen++;
+              clearStateImages(state);
               state.mode = 'sequence';
               state.config = devCachedCfg;
               state.frames = [parsed.frame0];
               state.totalFrames = 1;
+              state.keyStep = 1;
               state.images = [null];
-              state.loaded = new Set();
               setLayerVisibility('sequence', devCachedCfg);
-              loadCustomFrame(0, devKey, function () { renderBgCurrent(true); });
+              loadCustomFrame(0, devKey, function () { renderBgCurrent(true, true); });
               return;
             }
           }
@@ -370,7 +502,7 @@
           if (pendingGen === defaultQueueGen && !(heroBackgroundConfig || window.__heroBackgroundConfig)) {
             state.mode = 'default';
             loadDefaultFrame(0, mobile, function () {
-              renderBgCurrent(true);
+              renderBgCurrent(true, true);
               startDefaultQueue(mobile);
             });
           }
@@ -384,7 +516,7 @@
         state.config = cfg || {};
         setLayerVisibility('sequence', state.config);
         loadDefaultFrame(0, mobile, function () {
-          renderBgCurrent(true);
+          renderBgCurrent(true, true);
           startDefaultQueue(mobile);
         });
         return;
@@ -469,23 +601,22 @@
       if (cfg.mode === 'sequence') {
         setLayerVisibility('sequence', cfg);
         if (state.key !== cfgKey) {
+          state.gen++;
+          clearStateImages(state);
           state.mode = 'loading';
           state.frames = [];
-          state.images = [];
-          state.loaded = new Set();
-          lastDrawnImg = null;
-          lastDrawnIdx = -1;
+          state.pumpRunning = 0;
 
           const directFrames = Array.isArray(cfg.frames) ? cfg.frames.map(resolveUrl) : [];
           if (directFrames.length > 0) {
             state.mode = 'sequence';
             state.frames = directFrames;
             state.totalFrames = directFrames.length;
+            state.keyStep = Math.max(4, Math.ceil(directFrames.length / 60));
             state.images = new Array(directFrames.length);
-            state.loaded = new Set();
             state.key = cfgKey;
             loadCustomFrame(0, devKey, function () {
-              renderBgCurrent(true);
+              renderBgCurrent(true, true);
               startCustomQueue(devKey);
             });
           } else if (cfg.chunkPrefix) {
@@ -516,8 +647,10 @@
               state.mode = 'sequence';
               state.frames = new Array(expectedTotal);
               state.totalFrames = expectedTotal;
+              state.keyStep = Math.max(4, Math.ceil(expectedTotal / 60));
               state.images = new Array(expectedTotal);
               state.loaded = new Set();
+              state.decoding = new Set();
               state.key = cfgKey;
 
               d0.frames.forEach((f, idx) => { state.frames[idx] = f; });
@@ -526,21 +659,53 @@
                   localStorage.setItem(`ameer_cached_bg_frame0_${devKey}`, JSON.stringify({ key: cfgKey, frame0: d0.frames[0] }));
                 }
               } catch (e) {}
+
+              // Decode frame 0 immediately for instant display, then start controlled 2-worker scheduler
               loadCustomFrame(0, devKey, function () {
-                renderBgCurrent(true);
-                for (let k = 1; k < d0.frames.length; k++) loadCustomFrame(k, devKey);
+                renderBgCurrent(true, true);
+                startCustomQueue(devKey);
               });
 
               if (totalChunks > 1) {
-                let cursorChunk = 1;
-                let sequentialOffset = d0.frames.length;
+                const pendingChunks = new Set();
+                for (let c = 1; c < totalChunks; c++) pendingChunks.add(c);
+                const skeletonStep = Math.max(2, Math.floor(totalChunks / 10));
+                const skeletonChunks = [];
+                for (let c = skeletonStep; c < totalChunks; c += skeletonStep) skeletonChunks.push(c);
+                if (!skeletonChunks.includes(totalChunks - 1)) skeletonChunks.push(totalChunks - 1);
+
+                function takeNextPriorityChunk() {
+                  // 1. Download evenly spaced global skeleton chunks first so 0..100% scroll works quickly
+                  while (skeletonChunks.length > 0) {
+                    const sk = skeletonChunks.shift();
+                    if (pendingChunks.delete(sk)) return sk;
+                  }
+                  if (pendingChunks.size === 0) return null;
+                  // 2. Next fetch whichever chunk is closest to current scroll position
+                  const targetChunk = Math.max(1, Math.min(totalChunks - 1, Math.round(targetProgress * (totalChunks - 1))));
+                  let bestC = -1;
+                  let bestDist = Infinity;
+                  pendingChunks.forEach((c) => {
+                    const d = Math.abs(c - targetChunk);
+                    if (d < bestDist) {
+                      bestDist = d;
+                      bestC = c;
+                    }
+                  });
+                  if (bestC !== -1) {
+                    pendingChunks.delete(bestC);
+                    return bestC;
+                  }
+                  return null;
+                }
+
                 const chunkDocs = new Array(totalChunks);
                 chunkDocs[0] = doc0;
 
                 async function streamWorker() {
-                  while (cursorChunk < totalChunks) {
-                    const c = cursorChunk++;
-                    if (state.key !== cfgKey) return;
+                  while (state.key === cfgKey) {
+                    const c = takeNextPriorityChunk();
+                    if (c === null) return;
                     const snap = await fetchDocRetry(c);
                     chunkDocs[c] = snap;
                     if (snap && snap.exists && Array.isArray(snap.data().frames) && state.key === cfgKey) {
@@ -548,19 +713,18 @@
                       const startIdx = typeof data.startFrameIndex === 'number' ? data.startFrameIndex : null;
                       if (startIdx !== null) {
                         data.frames.forEach((f, idx) => { state.frames[startIdx + idx] = f; });
-                        for (let k = 0; k < data.frames.length; k += 2) {
-                          loadCustomFrame(startIdx + k, devKey);
-                        }
+                        startCustomQueue(devKey);
                       }
                     }
                   }
                 }
-                const workers = Array.from({ length: Math.min(6, totalChunks - 1) }, () => streamWorker());
+                const streamPool = mobile ? 3 : 4;
+                const workers = Array.from({ length: Math.min(streamPool, totalChunks - 1) }, () => streamWorker());
                 await Promise.all(workers);
 
                 if (state.key === cfgKey) {
                   // Finalize sequential fallback chunks (if old chunk format without startFrameIndex)
-                  let pos = sequentialOffset;
+                  let pos = d0.frames.length;
                   for (let c = 1; c < totalChunks; c++) {
                     const snap = chunkDocs[c];
                     if (snap && snap.exists && Array.isArray(snap.data().frames)) {
@@ -575,6 +739,7 @@
                   if (validLen > 0 && validLen !== state.totalFrames && state.frames.some(x => !x)) {
                     state.frames = state.frames.filter(Boolean);
                     state.totalFrames = state.frames.length;
+                    state.keyStep = Math.max(4, Math.ceil(state.totalFrames / 60));
                   }
                   startCustomQueue(devKey);
                 }
@@ -583,34 +748,47 @@
               console.warn('Sequence load fallback:', seqErr);
               state.mode = 'default';
               loadDefaultFrame(0, mobile, function () {
-                renderBgCurrent(true);
+                renderBgCurrent(true, true);
                 startDefaultQueue(mobile);
               });
             }
           } else {
             state.mode = 'default';
             loadDefaultFrame(0, mobile, function () {
-              renderBgCurrent(true);
+              renderBgCurrent(true, true);
               startDefaultQueue(mobile);
             });
           }
         } else {
           state.mode = 'sequence';
-          renderBgCurrent(true);
+          renderBgCurrent(true, true);
         }
       }
     }
 
     function resizeBgCanvas() {
-      const dpr = Math.min(window.devicePixelRatio || 1, 3);
-      canvas.width = Math.round(window.innerWidth * dpr);
-      canvas.height = Math.round(window.innerHeight * dpr);
-      const currentMobile = isMobileMode();
-      if (lastIsMobile !== currentMobile) {
-        lastIsMobile = currentMobile;
-        applyDeviceConfig(currentMobile);
+      const mobile = isMobileMode();
+      const rawDpr = window.devicePixelRatio || 1;
+      const capDpr = Math.min(rawDpr, 1.5);
+      let cw = Math.round(window.innerWidth * capDpr);
+      let ch = Math.round(window.innerHeight * capDpr);
+      const maxW = mobile ? 960 : 1920;
+      const maxH = mobile ? 1440 : 1200;
+      if (cw > maxW || ch > maxH) {
+        const shrink = Math.min(maxW / cw, maxH / ch);
+        cw = Math.max(1, Math.round(cw * shrink));
+        ch = Math.max(1, Math.round(ch * shrink));
+      }
+      activeDrawDpr = cw / Math.max(1, window.innerWidth);
+      canvas.width = cw;
+      canvas.height = ch;
+      refreshMaxScroll();
+
+      if (lastIsMobile !== mobile) {
+        lastIsMobile = mobile;
+        applyDeviceConfig(mobile);
       } else {
-        renderBgCurrent(true);
+        renderBgCurrent(true, true);
       }
     }
 
@@ -620,21 +798,31 @@
       applyDeviceConfig(isMobileMode());
     });
 
-    function bgAnimationLoop() {
+    function bgAnimationLoop(now) {
+      const tNow = now || performance.now();
+      const dt = Math.min(0.05, Math.max(0.001, (tNow - lastTickMs) / 1000));
+      lastTickMs = tNow;
+
       updateScrollDimming();
 
-      const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
-      if (maxScroll > 0) {
-        targetProgress = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+      if (cachedMaxScroll <= 0 && document.documentElement.scrollHeight > window.innerHeight) {
+        refreshMaxScroll();
+      }
+      if (cachedMaxScroll > 0) {
+        targetProgress = Math.max(0, Math.min(1, window.scrollY / cachedMaxScroll));
       }
 
       const diff = targetProgress - currentProgress;
-      if (Math.abs(diff) > 0.0001 || forceRedraw) {
-        if (Math.abs(diff) > 0.0001) {
-          currentProgress += diff * 0.09;
+      if (Math.abs(diff) > 0.00015 || forceRedraw) {
+        lastScrollPaintMs = tNow;
+        if (Math.abs(diff) > 0.00015) {
+          // Frame-rate independent smooth damping paired cleanly with Lenis/native scroll
+          const lerpFactor = 1 - Math.exp(-20 * dt);
+          currentProgress += diff * lerpFactor;
         } else {
           currentProgress = targetProgress;
         }
+        const wasForced = forceRedraw;
         forceRedraw = false;
 
         if (activeRenderMode === 'video-scroll' && videoEl && videoEl.duration && !videoEl.seeking) {
@@ -643,7 +831,7 @@
             videoEl.currentTime = targetTime;
           }
         } else {
-          renderBgCurrent(false);
+          renderBgCurrent(wasForced, false);
         }
       }
 
@@ -690,7 +878,7 @@
         if (i % 6 !== 0 && i !== DEFAULT_FRAMES - 1) queue.push(i);
       }
       let cursor = 0;
-      const WORKERS = 10;
+      const WORKERS = 4;
       function nextWorker() {
         if (gen !== defaultQueueGen) return;
         const devState = customCache[mobile ? 'mobile' : 'pc'];
@@ -701,51 +889,117 @@
       for (let w = 0; w < WORKERS; w++) nextWorker();
     }
 
-    // Custom uploaded sequence loader
+    // Custom uploaded sequence loader (off-main-thread createImageBitmap + bounded memory pool)
     function loadCustomFrame(idx, devKey, onDone) {
       const state = customCache[devKey];
-      if (!state || state.loaded.has(idx) || !state.frames[idx]) {
+      if (!state || state.loaded.has(idx) || state.decoding.has(idx) || !state.frames[idx]) {
         if (onDone) onDone();
         return;
       }
-      const img = new Image();
-      function onReady() {
-        state.images[idx] = img;
+      const decodeGen = state.gen;
+      const mobile = devKey === 'mobile';
+      const focusIdx = Math.max(0, Math.min((state.totalFrames || 1) - 1, Math.round(targetProgress * ((state.totalFrames || 1) - 1))));
+      const budget = getMaxDecodedBudget(mobile, state.totalFrames || 1);
+
+      if (state.loaded.size >= budget) {
+        evictFarthestFrame(state, focusIdx);
+      }
+
+      state.decoding.add(idx);
+      decodeFrameFast(state.frames[idx]).then((entry) => {
+        state.decoding.delete(idx);
+        if (state.gen !== decodeGen || !state.frames[idx]) {
+          disposeEntry(entry);
+          if (onDone) onDone();
+          return;
+        }
+        state.images[idx] = entry;
         state.loaded.add(idx);
         const curKey = isMobileMode() ? 'mobile' : 'pc';
         if (Math.abs(idx - lastDrawnIdx) <= 8 && curKey === devKey) {
           forceRedraw = true;
         }
         if (onDone) onDone();
+      }).catch(() => {
+        state.decoding.delete(idx);
+        if (onDone) onDone();
+      });
+    }
+
+    function pickNextCustomDecodeIdx(state, devKey) {
+      const total = state.totalFrames;
+      if (!total) return null;
+      const mobile = devKey === 'mobile';
+      const focus = Math.max(0, Math.min(total - 1, Math.round(targetProgress * (total - 1))));
+      const isAvail = (i) => i >= 0 && i < total && state.frames[i] && !state.loaded.has(i) && !state.decoding.has(i);
+
+      // 1. Immediate proximity window around scroll position (keeps active scrub 60fps)
+      if (isAvail(focus)) return { idx: focus, urgent: true };
+      const urgentRadius = 16;
+      for (let d = 1; d <= urgentRadius; d++) {
+        if (isAvail(focus + d)) return { idx: focus + d, urgent: true };
+        if (isAvail(focus - d)) return { idx: focus - d, urgent: true };
       }
-      img.onload = function () {
-        if (img.decode) {
-          img.decode().then(onReady).catch(onReady);
-        } else {
-          onReady();
-        }
-      };
-      img.onerror = function () { if (onDone) onDone(); };
-      img.src = state.frames[idx];
+
+      // Pause non-urgent background decoding briefly while actively drawing scroll frames
+      if (performance.now() - lastScrollPaintMs < 75) {
+        return { pauseMs: 85 };
+      }
+
+      // 2. Global skeleton keyframes (even spacing across entire page)
+      const step = state.keyStep || 8;
+      for (let i = 0; i < total; i += step) {
+        if (isAvail(i)) return { idx: i, urgent: false };
+      }
+      if (isAvail(total - 1)) return { idx: total - 1, urgent: false };
+
+      // 3. Smooth neighbor window around cursor up to cache budget (never thrashes memory)
+      const budget = getMaxDecodedBudget(mobile, total);
+      const rollingBudget = Math.max(32, budget - 64);
+      const fillRadius = Math.min(total, Math.floor(rollingBudget * 0.4));
+      for (let d = urgentRadius + 1; d <= fillRadius; d++) {
+        if (isAvail(focus + d)) return { idx: focus + d, urgent: false };
+        if (isAvail(focus - d)) return { idx: focus - d, urgent: false };
+      }
+
+      return null;
     }
 
     function startCustomQueue(devKey) {
       const state = customCache[devKey];
-      const total = state.totalFrames;
-      if (!total) return;
-      const queue = [];
-      for (let i = 4; i < total; i += 4) queue.push(i);
-      if (!queue.includes(total - 1)) queue.push(total - 1);
-      for (let i = 1; i < total; i++) {
-        if (i % 4 !== 0 && i !== total - 1) queue.push(i);
+      if (!state || !state.totalFrames) return;
+      const maxWorkers = 2;
+      if (state.pumpRunning >= maxWorkers) return;
+      const runGen = state.gen;
+
+      function pumpWorker() {
+        if (state.gen !== runGen || state.mode !== 'sequence') {
+          state.pumpRunning = Math.max(0, state.pumpRunning - 1);
+          return;
+        }
+        const pick = pickNextCustomDecodeIdx(state, devKey);
+        if (!pick) {
+          state.pumpRunning = Math.max(0, state.pumpRunning - 1);
+          return;
+        }
+        if (pick.pauseMs) {
+          setTimeout(pumpWorker, pick.pauseMs);
+          return;
+        }
+        loadCustomFrame(pick.idx, devKey, function () {
+          if (pick.urgent) {
+            pumpWorker();
+          } else {
+            // Yield gently between background decodes so rAF & user scrolling stay locked at 60fps
+            setTimeout(pumpWorker, 8);
+          }
+        });
       }
-      let cursor = 0;
-      const WORKERS = 10;
-      function nextWorker() {
-        if (cursor >= queue.length) return;
-        loadCustomFrame(queue[cursor++], devKey, nextWorker);
+
+      while (state.pumpRunning < maxWorkers) {
+        state.pumpRunning++;
+        pumpWorker();
       }
-      for (let w = 0; w < WORKERS; w++) nextWorker();
     }
 
     resizeBgCanvas();

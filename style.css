@@ -96,14 +96,18 @@ body {
   pointer-events: none;
   background: #000000;
   overflow: hidden;
+  transform: translateZ(0);
 }
 
 .bg-scroll-canvas-wrap canvas,
 .bg-scroll-canvas-wrap video,
 .bg-scroll-canvas-wrap img {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   height: 100%;
+  transform: translateZ(0);
 }
 
 .bg-scroll-canvas-wrap video,
@@ -115,19 +119,31 @@ body {
   display: none;
 }
 
+.bg-scroll-canvas-wrap::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: radial-gradient(
+    ellipse at 50% 45%,
+    rgba(0, 0, 0, 0) 35%,
+    rgba(0, 0, 0, 0.25) 72%,
+    rgba(0, 0, 0, 0.82) 100%
+  );
+  pointer-events: none;
+  transform: translateZ(0);
+}
+
 .bg-scroll-canvas-wrap::after {
   content: '';
   position: absolute;
   inset: 0;
-  background:
-    linear-gradient(rgba(0, 0, 0, var(--bg-scroll-dim, 0)), rgba(0, 0, 0, var(--bg-scroll-dim, 0))),
-    radial-gradient(
-      ellipse at 50% 45%,
-      rgba(0, 0, 0, 0) 35%,
-      rgba(0, 0, 0, 0.25) 72%,
-      rgba(0, 0, 0, 0.82) 100%
-    );
+  z-index: 3;
+  background: #000000;
+  opacity: var(--bg-scroll-dim, 0);
+  will-change: opacity;
   pointer-events: none;
+  transform: translateZ(0);
 }
 
 /* Custom Scrollbar */
@@ -155,9 +171,15 @@ body {
   border-radius: 50%;
   pointer-events: none;
   transform: translate(-50%, -50%);
+  will-change: transform;
   z-index: 1;
   transition: transform 0.08s ease-out, opacity 0.3s ease;
   opacity: 0.85;
+}
+@media (hover: none), (pointer: coarse) {
+  .cursor-glow {
+    display: none;
+  }
 }
 
 /* Master Container */
