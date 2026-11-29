@@ -2589,8 +2589,8 @@ html.lenis, html.lenis body {
 .kinetic-work-section {
   position: relative;
   overflow: hidden;
-  padding: 4rem 0 3rem;
-  min-height: 100vh;
+  padding: 2.5rem 0 1.25rem;
+  min-height: auto;
   background: transparent;
 }
 
@@ -2707,8 +2707,8 @@ html.lenis, html.lenis body {
   position: relative;
   z-index: 2;
   text-align: center;
-  margin-top: 2rem;
-  padding: 0 2rem 2rem;
+  margin-top: 1.5rem;
+  padding: 0 0 0.5rem;
 }
 
 .kinetic-archive-row .btn-archive {
