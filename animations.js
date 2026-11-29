@@ -1137,10 +1137,10 @@
       gsap.fromTo(heroLead, { opacity: 0.92, y: 8 }, { opacity: 1, y: 0, duration: 0.35, ease: 'power2.out', delay: 0.05, clearProps: 'transform,opacity' });
     }
     if (heroBg) {
-      gsap.fromTo(heroBg, { opacity: 0.85, scale: 0.98 }, { opacity: 1, scale: 1, duration: 0.6, ease: 'power2.out' });
-      // Parallax on scroll
+      gsap.fromTo(heroBg, { opacity: 0.9, scale: 0.98 }, { opacity: 1, scale: 1, duration: 0.5, ease: 'power2.out' });
+      // Subtle parallax on scroll without slicing watermark at top
       gsap.to(heroBg, {
-        yPercent: -30,
+        yPercent: -10,
         ease: 'none',
         scrollTrigger: {
           trigger: '.hero-section',

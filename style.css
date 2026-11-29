@@ -280,7 +280,8 @@ body {
   justify-content: center;
   align-items: flex-end;
   background: transparent;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: visible;
   margin-bottom: 28px;
 }
 
@@ -297,17 +298,17 @@ body {
 
 .hero-backdrop-word {
   position: absolute;
-  top: clamp(16px, 3vh, 45px);
+  top: clamp(22px, 4.5vh, 56px);
   left: 50%;
   transform: translateX(-50%);
   font-family: var(--font-condensed);
-  font-size: clamp(7.5rem, 18.5vw, 19rem);
+  font-size: clamp(7rem, 17vw, 17.5rem);
   font-weight: 700;
-  letter-spacing: 0.04em;
-  color: transparent;
-  -webkit-text-stroke: 1px rgba(222, 195, 157, 0.09);
+  letter-spacing: 0.05em;
+  color: rgba(223, 189, 105, 0.025);
+  -webkit-text-stroke: 1.4px rgba(223, 189, 105, 0.24);
   text-shadow: none;
-  line-height: 0.85;
+  line-height: 0.88;
   z-index: 1;
   pointer-events: none;
   user-select: none;
